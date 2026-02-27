@@ -9,24 +9,48 @@ import { PlatformStrategy } from '../types';
  */
 export class WindowsStrategy implements PlatformStrategy {
   private usePowerShell = true;
+  constructor(
+    private readonly powerShellCommand = 'powershell',
+    private readonly netstatCommand = 'netstat',
+    private readonly findstrCommand = 'findstr'
+  ) {}
 
   /**
    * Check if a command line belongs to an Antigravity process
    */
   private isAntigravityProcess(commandLine: string): boolean {
     const lowerCmd = commandLine.toLowerCase();
-    if (/--app_data_dir\s+antigravity\b/i.test(commandLine)) {
+    if (/--app_data_dir\s+(antigravity|windsurf|codeium)\b/i.test(commandLine)) {
       return true;
     }
-    if (lowerCmd.includes('\\antigravity\\') || lowerCmd.includes('/antigravity/')) {
+    if (
+      lowerCmd.includes('\\antigravity\\') ||
+      lowerCmd.includes('/antigravity/') ||
+      lowerCmd.includes('\\windsurf\\') ||
+      lowerCmd.includes('/windsurf/') ||
+      lowerCmd.includes('\\codeium\\') ||
+      lowerCmd.includes('/codeium/')
+    ) {
+      return true;
+    }
+    if (
+      lowerCmd.includes('--extension_server_port') &&
+      lowerCmd.includes('--csrf_token')
+    ) {
+      return true;
+    }
+    if (lowerCmd.includes('language_server') && lowerCmd.includes('--csrf_token')) {
       return true;
     }
     return false;
   }
 
   getProcessListCommand(processName: string): string {
+    if (processName === '*') {
+      return `${this.powerShellCommand} -NoProfile -Command "Get-CimInstance Win32_Process | Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress"`;
+    }
     if (this.usePowerShell) {
-      return `powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \\"name='${processName}'\\" | Select-Object ProcessId,CommandLine | ConvertTo-Json"`;
+      return `${this.powerShellCommand} -NoProfile -Command "Get-CimInstance Win32_Process -Filter \\"name='${processName}'\\" | Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress"`;
     }
     return `wmic process where "name='${processName}'" get ProcessId,CommandLine /format:list`;
   }
@@ -62,7 +86,7 @@ export class WindowsStrategy implements PlatformStrategy {
         if (!pid) return null;
 
         const portMatch = commandLine.match(/--extension_server_port[=\s]+(\d+)/);
-        const tokenMatch = commandLine.match(/--csrf_token[=\s]+([a-f0-9-]+)/i);
+        const tokenMatch = commandLine.match(/--csrf_token[=\s]+([a-zA-Z0-9_-]+)/);
 
         if (!tokenMatch?.[1]) return null;
 
@@ -89,7 +113,7 @@ export class WindowsStrategy implements PlatformStrategy {
       if (!this.isAntigravityProcess(commandLine)) continue;
 
       const portMatch = commandLine.match(/--extension_server_port[=\s]+(\d+)/);
-      const tokenMatch = commandLine.match(/--csrf_token[=\s]+([a-f0-9-]+)/i);
+      const tokenMatch = commandLine.match(/--csrf_token[=\s]+([a-zA-Z0-9_-]+)/);
 
       if (!tokenMatch?.[1]) continue;
 
@@ -104,11 +128,11 @@ export class WindowsStrategy implements PlatformStrategy {
   }
 
   getPortListCommand(pid: number): string {
-    return `netstat -ano | findstr "${pid}" | findstr "LISTENING"`;
+    return `${this.netstatCommand} -ano | ${this.findstrCommand} "${pid}"`;
   }
 
   parseListeningPorts(stdout: string): number[] {
-    const portRegex = /(?:127\.0\.0\.1|0\.0\.0\.0|\[::1?\]):(\d+)\s+\S+\s+LISTENING/gi;
+    const portRegex = /^\s*TCP\s+(?:127\.0\.0\.1|0\.0\.0\.0|\[::1?\]|::1?|localhost):(\d+)\s+\S+\s+\S+\s+\d+\s*$/gim;
     const ports: number[] = [];
     let match;
 
@@ -124,12 +148,24 @@ export class WindowsStrategy implements PlatformStrategy {
 }
 
 /**
+ * Windows strategy invoked from WSL shell
+ */
+export class WslWindowsStrategy extends WindowsStrategy {
+  constructor() {
+    super('powershell.exe', 'netstat.exe', 'findstr.exe');
+  }
+}
+
+/**
  * Unix strategy (macOS/Linux) using pgrep and lsof/ss
  */
 export class UnixStrategy implements PlatformStrategy {
   constructor(private platform: 'darwin' | 'linux') {}
 
   getProcessListCommand(processName: string): string {
+    if (processName === '*') {
+      return 'ps -eo pid=,args=';
+    }
     return `pgrep -fl ${processName}`;
   }
 

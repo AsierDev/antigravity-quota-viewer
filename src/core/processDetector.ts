@@ -7,25 +7,60 @@ import { exec } from 'child_process';
 import { promisify } from 'util';
 import * as https from 'https';
 import * as process from 'process';
+import * as os from 'os';
 import { ProcessInfo, PlatformStrategy } from '../types';
-import { WindowsStrategy, UnixStrategy } from './platformStrategies';
+import { WindowsStrategy, WslWindowsStrategy, UnixStrategy } from './platformStrategies';
 
 const execAsync = promisify(exec);
 
 export class ProcessDetector {
   private strategy: PlatformStrategy;
   private processName: string;
+  private fallbackDetectors: Array<{ strategy: PlatformStrategy; processName: string }> = [];
+
+  private isWsl(): boolean {
+    if (process.platform !== 'linux') {
+      return false;
+    }
+
+    return Boolean(
+      process.env.WSL_DISTRO_NAME ||
+      process.env.WSL_INTEROP ||
+      os.release().toLowerCase().includes('microsoft')
+    );
+  }
 
   constructor() {
     if (process.platform === 'win32') {
       this.strategy = new WindowsStrategy();
       this.processName = 'language_server_windows_x64.exe';
+      this.fallbackDetectors.push({
+        strategy: this.strategy,
+        processName: '*'
+      });
     } else if (process.platform === 'darwin') {
       this.strategy = new UnixStrategy('darwin');
       this.processName = `language_server_macos${process.arch === 'arm64' ? '_arm' : ''}`;
+      this.fallbackDetectors.push({
+        strategy: this.strategy,
+        processName: '*'
+      });
     } else {
       this.strategy = new UnixStrategy('linux');
       this.processName = 'language_server_linux';
+      this.fallbackDetectors.push({
+        strategy: this.strategy,
+        processName: '*'
+      });
+      if (this.isWsl()) {
+        const wslStrategy = new WslWindowsStrategy();
+        this.fallbackDetectors.push(
+          { strategy: wslStrategy, processName: 'language_server_windows_x64.exe' },
+          { strategy: wslStrategy, processName: 'language_server_windows_arm64.exe' },
+          { strategy: wslStrategy, processName: 'language_server.exe' },
+          { strategy: wslStrategy, processName: '*' }
+        );
+      }
     }
   }
 
@@ -33,34 +68,41 @@ export class ProcessDetector {
    * Detect Antigravity process and return connection info
    */
   async detect(maxRetries = 3): Promise<ProcessInfo | null> {
+    const detectors = [
+      { strategy: this.strategy, processName: this.processName },
+      ...this.fallbackDetectors
+    ];
+
     for (let i = 0; i < maxRetries; i++) {
-      try {
-        const cmd = this.strategy.getProcessListCommand(this.processName);
-        console.log(`[ProcessDetector] Executing: ${cmd}`);
-        
-        const { stdout } = await execAsync(cmd, { timeout: 5000 });
-        const info = this.strategy.parseProcessInfo(stdout);
+      for (const detector of detectors) {
+        try {
+          const cmd = detector.strategy.getProcessListCommand(detector.processName);
+          console.log(`[ProcessDetector] Executing: ${cmd}`);
+          
+          const { stdout } = await execAsync(cmd, { timeout: 5000 });
+          const info = detector.strategy.parseProcessInfo(stdout);
 
-        if (info) {
-          const ports = await this.getListeningPorts(info.pid);
-          console.log(`[ProcessDetector] Found ports: ${ports.join(', ')}`);
+          if (info) {
+            const ports = await this.getListeningPorts(info.pid, detector.strategy);
+            console.log(`[ProcessDetector] Found ports: ${ports.join(', ')}`);
 
-          if (ports.length > 0) {
-            const validPort = await this.findWorkingPort(ports, info.csrfToken);
-            
-            if (validPort) {
-              console.log(`[ProcessDetector] Valid port found: ${validPort}`);
-              return {
-                pid: info.pid,
-                extensionPort: info.extensionPort,
-                connectPort: validPort,
-                csrfToken: info.csrfToken
-              };
+            if (ports.length > 0) {
+              const validPort = await this.findWorkingPort(ports, info.csrfToken);
+              
+              if (validPort) {
+                console.log(`[ProcessDetector] Valid port found: ${validPort}`);
+                return {
+                  pid: info.pid,
+                  extensionPort: info.extensionPort,
+                  connectPort: validPort,
+                  csrfToken: info.csrfToken
+                };
+              }
             }
           }
+        } catch (error) {
+          console.error(`[ProcessDetector] Attempt ${i + 1} failed:`, error);
         }
-      } catch (error) {
-        console.error(`[ProcessDetector] Attempt ${i + 1} failed:`, error);
       }
 
       // Wait before retry
@@ -75,11 +117,11 @@ export class ProcessDetector {
   /**
    * Get listening ports for a process
    */
-  private async getListeningPorts(pid: number): Promise<number[]> {
+  private async getListeningPorts(pid: number, strategy: PlatformStrategy = this.strategy): Promise<number[]> {
     try {
-      const cmd = this.strategy.getPortListCommand(pid);
+      const cmd = strategy.getPortListCommand(pid);
       const { stdout } = await execAsync(cmd, { timeout: 3000 });
-      return this.strategy.parseListeningPorts(stdout);
+      return strategy.parseListeningPorts(stdout);
     } catch {
       return [];
     }
