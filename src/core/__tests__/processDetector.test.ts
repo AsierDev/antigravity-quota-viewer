@@ -3,6 +3,7 @@
  */
 
 import { ProcessDetector } from '../processDetector';
+import { UnixStrategy } from '../platformStrategies';
 import * as https from 'https';
 
 // Mock child_process
@@ -65,9 +66,112 @@ describe('ProcessDetector', () => {
         value: originalPlatform,
       });
     });
+
+    it('should configure Windows fallback strategy when running on WSL', () => {
+      const originalPlatform = process.platform;
+      const originalWslDistro = process.env.WSL_DISTRO_NAME;
+
+      Object.defineProperty(process, 'platform', { value: 'linux' });
+      process.env.WSL_DISTRO_NAME = 'Ubuntu';
+
+      const wslDetector = new ProcessDetector();
+      const fallbacks = (wslDetector as any).fallbackDetectors;
+
+      expect(fallbacks).toHaveLength(5);
+      expect(fallbacks[0].processName).toBe('*');
+      expect(fallbacks[1].processName).toBe('language_server_windows_x64.exe');
+      expect(fallbacks[2].processName).toBe('language_server_windows_arm64.exe');
+      expect(fallbacks[3].processName).toBe('language_server.exe');
+      expect(fallbacks[4].processName).toBe('*');
+
+      Object.defineProperty(process, 'platform', { value: originalPlatform });
+      if (originalWslDistro === undefined) {
+        delete process.env.WSL_DISTRO_NAME;
+      } else {
+        process.env.WSL_DISTRO_NAME = originalWslDistro;
+      }
+    });
   });
 
   describe('detect', () => {
+    it('should use Windows fallback strategy when running on WSL', async () => {
+      const originalPlatform = process.platform;
+      const originalWslDistro = process.env.WSL_DISTRO_NAME;
+
+      Object.defineProperty(process, 'platform', { value: 'linux' });
+      process.env.WSL_DISTRO_NAME = 'Ubuntu';
+
+      const wslDetector = new ProcessDetector();
+      const commands: string[] = [];
+
+      mockExec.mockImplementation((cmd: string, options: any, callback: Function) => {
+        commands.push(cmd);
+
+        if (cmd.includes('pgrep -fl language_server_linux')) {
+          callback(null, { stdout: '', stderr: '' });
+          return;
+        }
+
+        if (cmd.includes('powershell.exe') && cmd.includes("name='language_server_windows_x64.exe'")) {
+          callback(null, {
+            stdout: JSON.stringify({
+              ProcessId: 34567,
+              CommandLine:
+                'C:\\\\Antigravity\\\\language_server_windows_x64.exe --extension_server_port=42100 --csrf_token=AbC123-Token'
+            }),
+            stderr: ''
+          });
+          return;
+        }
+
+        if (cmd.includes('netstat.exe') && cmd.includes('findstr.exe')) {
+          callback(null, {
+            stdout: '  TCP    127.0.0.1:42101    0.0.0.0:0    LISTENING    34567',
+            stderr: ''
+          });
+          return;
+        }
+
+        callback(null, { stdout: '', stderr: '' });
+      });
+
+      const mockReq: any = {
+        on: jest.fn(function(this: any) { return this; }),
+        write: jest.fn(),
+        end: jest.fn(),
+        destroy: jest.fn(),
+      };
+
+      mockHttpsRequest.mockImplementation((options: any, callback?: any) => {
+        const mockRes: any = {
+          statusCode: 200,
+          on: jest.fn(),
+        };
+
+        if (callback) {
+          callback(mockRes);
+        }
+
+        return mockReq;
+      });
+
+      const result = await wslDetector.detect(1);
+
+      expect(result).not.toBeNull();
+      expect(result?.pid).toBe(34567);
+      expect(result?.connectPort).toBe(42101);
+      expect(commands.some(cmd => cmd.includes('pgrep -fl language_server_linux'))).toBe(true);
+      expect(commands.some(cmd => cmd.includes('powershell.exe'))).toBe(true);
+      expect(commands.some(cmd => cmd.includes('netstat.exe'))).toBe(true);
+
+      Object.defineProperty(process, 'platform', { value: originalPlatform });
+      if (originalWslDistro === undefined) {
+        delete process.env.WSL_DISTRO_NAME;
+      } else {
+        process.env.WSL_DISTRO_NAME = originalWslDistro;
+      }
+    });
+
     it('should return null when process is not found', async () => {
       mockExec.mockImplementation((cmd: string, options: any, callback: Function) => {
         callback(null, { stdout: '', stderr: '' });
@@ -78,6 +182,10 @@ describe('ProcessDetector', () => {
     });
 
     it('should retry on failure', async () => {
+      const originalPlatform = process.platform;
+      Object.defineProperty(process, 'platform', { value: 'win32' });
+      const winDetector = new ProcessDetector();
+
       let callCount = 0;
       mockExec.mockImplementation((cmd: string, options: any, callback: Function) => {
         callCount++;
@@ -88,8 +196,10 @@ describe('ProcessDetector', () => {
         }
       });
 
-      await detector.detect(3);
-      expect(callCount).toBe(3);
+      await winDetector.detect(3);
+      expect(callCount).toBe(6);
+
+      Object.defineProperty(process, 'platform', { value: originalPlatform });
     });
 
     it('should return process info when found and port is valid', async () => {
@@ -308,7 +418,7 @@ describe('ProcessDetector', () => {
         callback(null, { stdout: 'TCP *:42101 (LISTEN)\nTCP *:42102 (LISTEN)', stderr: '' });
       });
 
-      const result = await (detector as any).getListeningPorts(12345);
+      const result = await (detector as any).getListeningPorts(12345, new UnixStrategy('linux'));
       expect(result).toEqual([42101, 42102]);
     });
   });
